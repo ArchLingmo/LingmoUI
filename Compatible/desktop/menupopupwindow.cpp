@@ -19,9 +19,109 @@
 
 #include "menupopupwindow.h"
 #include <QGuiApplication>
+#include <QDebug>
+#include <QKeyEvent>
 #include <QQuickItem>
 #include <QQuickRenderControl>
 #include <QScreen>
+#include <QTimer>
+
+#ifdef HAVE_LAYERSHELLQT
+#include "../platforms/linux/layershell.h"
+#include <LayerShellQt/Window>
+#endif
+
+namespace {
+
+// The window of this app that last got a press: what QtWayland parents a
+// popup to when it has no transient parent. A DesktopMenu { } usually has
+// none, and a dock or panel never takes focus, so this is how we learn which
+// window the menu was opened from.
+class LastInputTracker : public QObject {
+public:
+    static LastInputTracker* self()
+    {
+        static LastInputTracker* tracker = [] {
+            auto* t = new LastInputTracker;
+            qApp->installEventFilter(t);
+            return t;
+        }();
+        return tracker;
+    }
+
+    QPointer<QWindow> window;
+    QPoint localPos; // of the last press in window
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        switch (event->type()) {
+        case QEvent::MouseButtonPress:
+        case QEvent::TouchBegin:
+        case QEvent::KeyPress:
+            if (auto* w = qobject_cast<QWindow*>(watched)) {
+                if (!qobject_cast<MenuPopupWindow*>(w)) {
+                    window = w;
+                    if (event->type() == QEvent::MouseButtonPress)
+                        localPos = static_cast<QMouseEvent*>(event)->position().toPoint();
+                    else if (event->type() == QEvent::TouchBegin
+                        && !static_cast<QTouchEvent*>(event)->points().isEmpty())
+                        localPos = static_cast<QTouchEvent*>(event)->points().first().position().toPoint();
+                }
+            }
+            break;
+        default:
+            break;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    LastInputTracker()
+        : QObject(qApp)
+    {
+    }
+};
+
+bool isWayland()
+{
+    return QGuiApplication::platformName().startsWith(QLatin1String("wayland"));
+}
+
+#ifdef HAVE_LAYERSHELLQT
+// Where the compositor put a layer-shell window. Qt can't know (a layer surface
+// has no global position on Wayland; its geometry() keeps 0,0 or whatever was
+// asked), so work it out from the anchors and margins, as the compositor does.
+// Returns false for a window that isn't a layer surface.
+bool layerOrigin(QWindow* w, QPoint* origin)
+{
+    auto* ls = w->findChild<LayerShellQt::Window*>(QString(), Qt::FindDirectChildrenOnly);
+    if (!ls || !w->screen())
+        return false;
+    using LS = LayerShellQt::Window;
+    const QRect s = w->screen()->geometry();
+    const QMargins m = ls->margins();
+    const LS::Anchors a = ls->anchors();
+    const QSize size = w->size();
+
+    auto place = [](bool lo, bool hi, int start, int length, int mlo, int mhi, int extent) {
+        if (lo && !hi)
+            return start + mlo;
+        if (hi && !lo)
+            return start + length - mhi - extent;
+        if (lo && hi)
+            return start + mlo + (length - mlo - mhi - extent) / 2;
+        return start + (length - extent) / 2;
+    };
+    origin->setX(place(a & LS::AnchorLeft, a & LS::AnchorRight, s.x(), s.width(),
+        m.left(), m.right(), size.width()));
+    origin->setY(place(a & LS::AnchorTop, a & LS::AnchorBottom, s.y(), s.height(),
+        m.top(), m.bottom(), size.height()));
+    return true;
+}
+#endif
+
+} // namespace
 
 MenuPopupWindow::MenuPopupWindow(QQuickWindow* parent)
     : QQuickWindow(parent)
@@ -32,6 +132,8 @@ MenuPopupWindow::MenuPopupWindow(QQuickWindow* parent)
 {
     setFlags(Qt::Popup);
     setColor(Qt::transparent);
+    if (isWayland())
+        LastInputTracker::self();
     connect(qApp, SIGNAL(applicationStateChanged(Qt::ApplicationState)), this,
         SLOT(applicationStateChanged(Qt::ApplicationState)));
 }
@@ -51,11 +153,22 @@ void MenuPopupWindow::show()
     int posx = pos.x();
     int posy = pos.y();
 
-    QWindow* pw = transientParent();
-    if (!pw && parentItem())
-        pw = parentItem()->window();
-    if (!pw)
-        pw = this;
+    QWindow* host = hostWindow();
+    QWindow* pw = host ? host : this;
+
+#ifdef HAVE_LAYERSHELLQT
+    // Wayland: QCursor::pos() is only the pointer within a layer-shell host (a
+    // dock, a panel), whose place on screen Qt doesn't know; add that place
+    QPoint origin;
+    if (isWayland() && host && !qobject_cast<MenuPopupWindow*>(host) && layerOrigin(host, &origin)) {
+        auto* tracker = LastInputTracker::self();
+        const QPoint local = tracker->window == host ? tracker->localPos
+                                                     : pos - host->position();
+        pos = origin + local;
+        posx = pos.x();
+        posy = pos.y();
+    }
+#endif
 
     // the screen under the pointer: a menu without a parent window (from the Island, a
     // tray icon) must open where it was asked for, not on the primary screen
@@ -83,11 +196,112 @@ void MenuPopupWindow::show()
 
     posy = qBound(g.top(), posy, g.bottom() - h - margin);
 
+    if (!m_layerMode && !isVisible())
+        setupLayerSurface(host);
+
     setGeometry(posx, posy, w, h);
 
+    m_wasActive = false;
     QQuickWindow::show();
+
+    if (m_layerMode) {
+        // No grabs on a layer surface: closed by Escape, losing focus, or a
+        // press on another window of this app (see eventFilter)
+        requestActivate();
+        return;
+    }
+
     setMouseGrabEnabled(true);
     setKeyboardGrabEnabled(true);
+
+    // Last resort: a popup the compositor never maps would keep the grab and
+    // leave its host deaf to input; let it go
+    QTimer::singleShot(1500, this, [this] {
+        if (isVisible() && !isExposed() && !m_dismissed) {
+            qWarning() << "MenuPopupWindow: menu never got mapped, closing it";
+            dismissPopup();
+        }
+    });
+}
+
+QWindow* MenuPopupWindow::hostWindow() const
+{
+    if (QWindow* w = transientParent())
+        return w;
+    if (m_parentItem && m_parentItem->window())
+        return m_parentItem->window();
+    // DesktopMenu { } declared inside an item: its QObject parent leads to it
+    for (QObject* o = parent(); o; o = o->parent()) {
+        if (auto* item = qobject_cast<QQuickItem*>(o)) {
+            if (item->window())
+                return item->window();
+        }
+        if (auto* win = qobject_cast<QWindow*>(o))
+            return win;
+    }
+    if (QWindow* last = LastInputTracker::self()->window)
+        return last;
+    QWindow* focus = QGuiApplication::focusWindow();
+    return focus != this ? focus : nullptr;
+}
+
+void MenuPopupWindow::setupLayerSurface(QWindow* host)
+{
+#ifdef HAVE_LAYERSHELLQT
+    if (!LayerShell::supported())
+        return;
+    // A host that is a normal window takes a normal xdg_popup. Without a host
+    // that popup can't be created at all on Wayland, and a layer-shell host
+    // can't take one: both get a layer surface. (LayerShellQt::Window::get()
+    // makes the role object a child of its window.)
+    if (host && !host->findChild<LayerShellQt::Window*>(QString(), Qt::FindDirectChildrenOnly))
+        return;
+
+    m_layerMode = true;
+    if (handle())
+        destroy();
+    setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
+    setTransientParent(nullptr);
+
+    auto* layer = LayerShell::qmlAttachedProperties(this);
+    layer->setScope(QStringLiteral("lingmo-menu"));
+    layer->setLayer(LayerShell::LayerOverlay);
+    layer->setKeyboardInteractivity(LayerShell::KeyboardOnDemand);
+    layer->setActivateOnShow(true);
+    layer->setPositionFromWindow(true);
+
+    connect(this, &QWindow::activeChanged, this, &MenuPopupWindow::layerActiveChanged);
+    qApp->installEventFilter(this);
+#else
+    Q_UNUSED(host)
+#endif
+}
+
+void MenuPopupWindow::layerActiveChanged()
+{
+    if (isActive()) {
+        m_wasActive = true;
+        return;
+    }
+    if (!m_wasActive || !isVisible() || m_dismissed)
+        return;
+    // Focus went to one of our submenus: stay open
+    if (auto* sub = qobject_cast<MenuPopupWindow*>(QGuiApplication::focusWindow())) {
+        if (sub->hostWindow() == this)
+            return;
+    }
+    dismissPopup();
+}
+
+bool MenuPopupWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    if (m_layerMode && isVisible() && !m_dismissed
+        && (event->type() == QEvent::MouseButtonPress || event->type() == QEvent::TouchBegin)) {
+        auto* w = qobject_cast<QWindow*>(watched);
+        if (w && w != this && !qobject_cast<MenuPopupWindow*>(w))
+            dismissPopup();
+    }
+    return QQuickWindow::eventFilter(watched, event);
 }
 
 void MenuPopupWindow::setParentItem(QQuickItem* item)
@@ -167,6 +381,12 @@ void MenuPopupWindow::mouseReleaseEvent(QMouseEvent* e)
 
 bool MenuPopupWindow::event(QEvent* event)
 {
+    if (event->type() == QEvent::KeyPress
+        && static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape && isVisible()) {
+        dismissPopup();
+        return true;
+    }
+
     // QTBUG-45079
     // This is a workaround for popup menu not being closed when using touch
     // input. Currently mouse synthesized events are not created for touch events

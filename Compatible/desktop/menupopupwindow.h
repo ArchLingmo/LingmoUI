@@ -55,15 +55,28 @@ protected:
     void mouseReleaseEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     bool event(QEvent*) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 protected slots:
     void applicationStateChanged(Qt::ApplicationState state);
 
 private:
+    // The window the menu was opened from (transient parent, parent item's
+    // window, the QML item it is declared in, or the focused window)
+    QWindow* hostWindow() const;
+    // Wayland: a menu opened from a layer-shell surface (dock, statusbar) can't
+    // be an xdg_popup there (layershellqt: "Cannot attach popup of unknown
+    // type"): it never maps, yet Qt keeps it open with its grab and the host
+    // stops taking input. Such menus become overlay layer surfaces instead.
+    void setupLayerSurface(QWindow* host);
+    void layerActiveChanged();
+
     QQuickItem* m_parentItem;
     QPointer<QQuickItem> m_contentItem;
     bool m_mouseMoved;
     bool m_dismissed;
+    bool m_layerMode = false;
+    bool m_wasActive = false;
 };
 
 #endif
