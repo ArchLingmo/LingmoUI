@@ -329,6 +329,13 @@ void MenuPopupWindow::dismissPopup()
 {
     m_dismissed = true;
     emit popupDismissed();
+    // Let go of the grabs taken in show() before hiding: on Wayland a hidden
+    // popup that still holds the mouse grab keeps the pointer, and the window
+    // that opened the menu stops getting clicks (keyboard still works)
+    if (!m_layerMode) {
+        setMouseGrabEnabled(false);
+        setKeyboardGrabEnabled(false);
+    }
     hide();
 }
 
